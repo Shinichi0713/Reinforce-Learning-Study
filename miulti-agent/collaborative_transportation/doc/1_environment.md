@@ -155,6 +155,285 @@ __6.2 auto_release_steps（学習補助）__
 
 ## 実験コード作成
 
+今回作成した環境コード `coop_transport_env.py` の実装について、コード構造から設計意図まで体系的に解説します。
+
+### 1. 全体アーキテクチャ
+
+コードは大きく5つの層に分かれています。
+
+| 層 | クラス/関数 | 役割 |
+|---|---|---|
+| **Config層** | `MapConfig`, `RobotConfig`, `CargoConfig`, `SensorConfig`, `RewardConfig`, `TerminationConfig`, `EnvConfig` | dataclassによる型安全な設定管理 |
+| **Map層** | `GridMap`, `MapGenerator`, `_cheb_dist_cells`, `_reachable`, `_dijkstra` | 迷路生成と測地距離計算 |
+| **Curriculum層** | `Curriculum` | 成功率に応じた難易度自動調整 |
+| **Environment層** | `CooperativeTransportEnv` | PettingZoo互換の環境本体 |
+| **Utility層** | `load_config`, `make_env` | 設定読み込みと環境構築 |
+
+### 2. Config層：dataclassによる設定管理
+
+全設定を `@dataclass` で定義することで、**型安全性とデフォルト値の明確化**を実現しています。
+
+```python
+@dataclass
+class RewardConfig:
+    gamma: float = 0.99
+    carry_weight: float = 5.0
+    hold_weight: float = 1.0
+    ...
+```
+
+`load_config()` は、dictまたはYAMLパスから部分指定された設定を既存のデフォルト設定にマージします。これにより、**「変更したいパラメータだけを指定すればよい」** という使いやすさを確保しています。
+
+```python
+env = make_env({"term": {"auto_release_steps": 3}})  # 自動成功だけ変更、他はデフォルト
+```
+
+### 3. Map層：迷路生成と測地距離計算
+
+__3.1 マップ生成（`MapGenerator`）__
+
+マップ生成は以下の手順で行われます。
+
+1. **自己回避ウォーク**: 格子ノード（4×4）上でランダムウォークを行い、startからgoalへの本線経路を生成。`straight_bias` パラメータで「直進しやすさ」を調整し、難易度が高いほど曲がりやすくなります。
+2. **行き止まり分岐**: 本線上のノードから短い分岐路を追加。これはエージェントを惑わすデコイとして機能します。
+3. **占有グリッドへの変換**: 経路を一定幅（難易度で変化）の矩形として占有グリッドに描画。
+4. **静的障害物の配置**: ランダムな矩形障害物を配置しますが、**必ず「ロボット1台が通れる経路が残る」ことを `_reachable()` で検証**してから配置します。これにより、到達不能マップの生成を防ぎます。
+
+__3.2 測地距離計算（`_dijkstra`）__
+
+ゴールセルから全セルへの最短経路距離をDijkstra法で計算します。
+
+```python
+fld = _dijkstra(~wall, cost, gcell, res)
+```
+
+特徴的な点は、**壁際コスト加重**です。
+
+```python
+cost = 1.0 + 3.0 * np.clip((3 - cc) / 2.0, 0, 1)
+```
+
+`cc` は壁からのチェビシェフ距離です。壁に近いセルほどコストが高くなるため、**測地距離が自然に通路中央を通るようになります**。これにより、エージェントは壁際ではなく通路中央を通るように誘導されます。
+
+__3.3 経路方向の先読み（`flow`）__
+
+```python
+flow = np.where(nrm > 0, vec / np.maximum(nrm, 1e-6), 0.0)
+```
+
+各セルから「よりゴールに近い隣接セル」への方向ベクトルを事前計算します。これが `nav_hint=True` 時の観測に含まれる経路方向ヒントの元データになります。
+
+### 4. Curriculum層：難易度自動調整
+
+```python
+class Curriculum:
+    def update(self, success: bool) -> float:
+        self.hist.append(float(success))
+        if len(self.hist) == self.window:  # デフォルト50エピソード
+            sr = float(np.mean(self.hist))
+            if sr >= self.up:      # 80%以上 → 難易度+0.1
+                self.difficulty = min(1.0, self.difficulty + self.step)
+                self.hist.clear()
+            elif sr <= self.down:  # 30%以下 → 難易度-0.1
+                self.difficulty = max(0.0, self.difficulty - self.step)
+                self.hist.clear()
+        return self.difficulty
+```
+
+**成功率が高すぎたら難易度を上げ、低すぎたら下げる**というシンプルな機構です。`window` エピソード分のバッファが埋まるまで難易度は変化しないため、短期的な揺らぎに影響されにくい設計です。
+
+### 5. Environment層：`CooperativeTransportEnv`
+
+__5.1 観測・行動空間__
+
+```python
+observation_space = Dict({
+    "visual": Box(0.0, 1.0, shape=(32, 5)),   # レイスキャン画像
+    "vector": Box(-inf, inf, shape=(21,))       # ベクトル観測
+})
+
+action_space = Box([-1,-1,-1,0], [1,1,1,1])    # [vx, vy, ω, grip]
+```
+
+- `visual` は32本のレイ×5チャンネル（depth, wall, partner, cargo, goal_seen）
+- `action_space` の grip は連続値（0〜1）ですが、ヒステリシス（`grip_on=0.6`, `grip_off=0.4`）により内部的にバイナリ化されます
+
+__5.2 `reset()`：エピソード初期化__
+
+```python
+def reset(self, seed=None, options=None):
+    self.map = self.map_gen.generate(self.rng, self.difficulty)
+    # ロボットの初期位置: スタート地点の左右に配置
+    self.pos = np.stack([m.start_pos + perp * lat * sgn,
+                         m.start_pos - perp * lat * sgn])
+    self._phi = self._phi_parts()  # ポテンシャルの初期値を記録
+```
+
+重要な点は、`self._phi` に**エピソード開始時のポテンシャル値を保存**することです。これが次の `step` で報酬計算に使われます。
+
+__5.3 `step()`：1ステップの処理フロー__
+
+`step()` は以下の順序で処理を行います。
+
+1. **行動のクリップ**: `action_space.low/high` で行動をクリップ
+2. **グリップ状態更新**: ヒステリシスによるON/OFF判定
+3. **ロボット移動**: `self.rng.permutation(2)` で処理順をランダム化（**先手有利の排除**）
+4. **搬送中の荷物更新**: 2台の中点に荷物を拘束。壁衝突時は移動を取り消し
+5. **間隔逸脱チェック**: ロボット間距離が `max_sep` を超えたら落下
+6. **グリップ解除チェック**: 片方が解除したら `_release()` を呼び出し
+7. **保持成立判定**: 両方が射程内にいて、間隔が適切で、荷物が壁に埋まっていなければ保持成立
+8. **自動成功チェック**: `auto_release_steps` 設定時、ゴール内保持で自動成功
+9. **報酬計算**: `_compute_rewards()`
+10. **終了判定**: 成功/失敗/打ち切り
+
+__物理の設計ポイント：壁沿いの滑り__
+
+```python
+# _move_robot 内
+for cand in (np.array([new[0], self.pos[i][1]]),   # x方向だけ移動
+             np.array([self.pos[i][0], new[1]])):    # y方向だけ移動
+    if self._blocked(i, cand) == 0:
+        self.pos[i] = cand
+        return
+```
+
+斜め移動が壁に阻まれた場合、**x方向またはy方向だけの移動を試みる**ことで、壁に沿って滑る挙動を実現しています。これにより、搬送中の荷物が壁に当たって完全に停止する「詰まり」を緩和します。
+
+__搬送中の荷物位置更新__
+
+```python
+if self.held:
+    mid = self.pos.mean(0)  # 2台の中点が荷物位置
+    if self.map.hits(mid, cfg.cargo.radius):
+        self.pos = prev       # 壁衝突 → 移動取り消し
+    else:
+        self.cargo = mid
+```
+
+荷物は常に2台の中点に拘束されます。これが「協調搬送」の物理的本質です。
+
+### 6. 報酬計算：コードの核心
+
+__6.1 ポテンシャル関数（`_phi_parts`）__
+
+```python
+def _phi_parts(self, force_held=False):
+    carry = rc.carry_weight * clip(1.0 - m.geo(self.cargo) / m.G0, 0.0, 1.0)
+    hold = rc.hold_weight * float(held)
+    appr = rc.approach_weight * (1.0 - min(1.0, dd / approach_norm)) * (0.0 if held else 1.0)
+    ready = rc.ready_weight * ((d <= grip_range) & grip & (not held))
+    return carry, hold, appr, ready
+```
+
+**全てのポテンシャルが0以上**であることが保証されています。これがidleハック防止の核心です。
+
+__6.2 報酬計算（`_compute_rewards`）__
+
+```python
+pc, ph, pa, pr = self._phi           # 前ステップのポテンシャル
+nc, nh, na, nr = self._phi_parts()   # 現ステップのポテンシャル
+self._phi = self._phi_parts()        # 次ステップ用に保存
+
+# チーム項（ポテンシャルベース報酬整形）
+team["carry"] = g * nc - pc   # γΦ(s') - Φ(s)
+team["hold"] = g * nh - ph    # 保持/落下の差分
+```
+
+**ポテンシャルベース報酬整形の式 `γΦ(s') − Φ(s)` がそのままコード化されています**。これにより、往復や連打では報酬の合計がゼロ（厳密にはγ<1で微損）になり、報酬ハックが原理的に不可能になります。
+
+__6.3 非ポテンシャル項の抑制__
+
+```python
+time_penalty = -0.005          # 時間ペナルティ（小さめ）
+collision_penalty = -0.05     # 衝突ペナルティ（小さめ）
+cargo_collision_penalty = -0.02 # 荷物の壁衝突（小さめ）
+```
+
+これらはポテンシャル項の最大値（約6.3）に対して**1〜2桁小さい**値に設定されています。これにより、「衝突を避けるために動かない」という局所解に陥るリスクを回避しています。
+
+__6.4 隊形報酬（`formation`）__
+
+```python
+if rc.formation_enabled:
+    narrow = clip((narrow_wide - clearance) / (narrow_wide - narrow_tight), 0, 1)
+    align = abs(axis[0] * fd[1] - axis[1] * fd[0])  # 外積 = 直交度
+    team["formation"] = rc.formation_weight * narrow * align
+```
+
+狭い場所（`narrow` が大きい）で、2台の軸が進行方向に対して直交（横並び）になっているほど報酬が入ります。これは**狭路での隊形制御**を学習させるための設計です。
+
+### 7. 観測設計の詳細
+
+__7.1 レイスキャン（`_scan`）__
+
+```python
+def _scan(self, i):
+    # 各レイに対して壁・相手・荷物・ゴールの交点を計算
+    depth = np.minimum(wall_t, np.minimum(t_p, t_c))
+    is_p = (t_p <= depth) & np.isfinite(t_p)  # 相手が見えるか
+    is_c = (t_c <= depth) & np.isfinite(t_c)  # 荷物が見えるか
+    is_w = ~(is_p | is_c)                      # 壁か
+    goal_seen = (t_g < wall_t) | inside       # ゴールが壁に隠れていないか
+```
+
+**円とレイの交点判定**を解析的に解いています。`b = dirs @ rel` はレイ方向への射影、`disc = b*b - (rel@rel - r*r)` は判別式です。これにより、PyBulletなどの物理エンジンに依存せず、純粋に幾何学的にレイキャストを実現しています。
+
+__7.2 ベクトル観測（`_obs`）__
+
+21次元のベクトルは以下の構成です。
+
+| 次元 | 内容 |
+|---|---|
+| 0-3 | 自己速度（vx, vy, ω）とグリップ状態 |
+| 4-9 | 相手の相対位置（2D）、相対向き（sin, cos）、グリップ状態、通信可用フラグ |
+| 10-12 | 荷物の相対位置（2D）と可視フラグ |
+| 13-15 | 保持状態、射程内フラグ、落下回数比率 |
+| 16-18 | 経路方向ヒント（2D）と測地距離比率（`nav_hint=True` 時） |
+| 19-20 | ゴール内判定、時間経過比率 |
+
+**通信範囲外では相手情報がゼロ埋め**、**荷物可視範囲外では荷物位置がゼロ埋め**になるため、エージェントは「情報がない」ことを観測から推論する必要があります。
+
+### 8. 集中Critic用の `state()`
+
+```python
+def state(self) -> np.ndarray:
+    # 全エージェントの正規化された状態 + 荷物状態 + ゴール状態
+    # shape = (STATE_DIM,) = (21,)
+```
+
+CTDE（Centralized Training with Decentralized Execution）において、学習時に集中Criticが使えるよう、**グローバル状態を正規化して返します**。実行時には各エージェントは自分の観測だけを使いますが、学習時はこのstateを使ってより正確な値関数を学習できます。
+
+### 9. RenderとMetrics
+
+__9.1 `render()`__
+
+占有グリッドを色分けして可視化します。
+
+- 壁: ダークグレー `(60, 60, 70)`
+- 通路: ライトグレー `(225, 225, 215)`
+- ゴール: 緑 `(120, 220, 120)`
+- 荷物（未保持）: 黄 `(230, 160, 40)`
+- 荷物（保持中）: 赤 `(240, 90, 30)`
+- ロボット0: 青 `(50, 90, 230)`
+- ロボット1: 紫 `(200, 50, 200)`
+
+保持中はロボットと荷物の間に黒い線（拘束）を描画します。
+
+__9.2 `get_metrics()`__
+
+直近100エピソードの統計を返します。
+
+```python
+{
+    "episodes": 100,
+    "success_rate": 0.35,
+    "mean_goal_time": 450.2,      # 成功エピソードの平均ステップ数
+    "mean_drops": 2.1,            # 平均落下回数
+    "mean_collisions": 15.3,      # 平均衝突回数
+    "mean_final_geo_frac": 0.72   # 平均最終進捗率（1.0=全く進まず）
+}
+```
+
 
 
 
