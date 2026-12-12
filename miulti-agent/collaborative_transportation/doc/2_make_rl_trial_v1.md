@@ -42,7 +42,7 @@ decPLM の「同じ方策を全エージェントが共有する」という設�
 
 ## 学習の構成
 
-今回構築するシステムの構成は、decPLM の「報酬設計」と「段階的訓練」の原理を、今回2D協調搬送環境にモジュール化して移植したものです。全体として「環境層」「報酬・カリキュラム層」「ネットワーク層」「学習制御層」の四層からなる構成とします。
+今回学習の実装コードの構成について説明していきます。
 
 ### 1. システムの四層構造
 
@@ -137,5 +137,125 @@ decPLM の原理は、主に「報酬設計」と「訓練カリキュラム」�
 
 ![1797037852801](image/2_make_rl_trial_v1/1797037852801.png)
 
+## 実装解説
 
+decPLM の原理は、このNotebookでは主に「星座報酬（Constellation Reward）」と「段階カリキュラム」の二つにコード化されています。以下、実際のコードとともに要点を説明します。
+
+### 1. 星座報酬：「剛体結合のように振る舞え」を数値化する
+
+decPLM の核心である星座報酬は、`_constellation_phi` メソッドで実装されています。各ロボットの「中心・前方点・側方点」の3点を、荷物中心と進行方向から定まる目標点群に合わせるポテンシャルを計算します。
+
+```python
+def _constellation_phi(self, force_held: bool = False) -> np.ndarray:
+    c = self.cargo
+    ax = self.pos[1] - self.pos[0]
+    ax = ax / max(np.linalg.norm(ax), 1e-6)
+    fd = self.map.flow_dir(c)
+    # 進行方向 psi を求め、目標フレームの軸 e1, e2 を定義
+    e1, e2 = np.array([math.cos(psi), math.sin(psi)]), np.array([-math.sin(psi), math.cos(psi)])
+    L = rc.constellation_ell
+    for i in range(2):
+        # 目標位置 tc: 荷物中心から ±d0/2 だけ離れた位置
+        tc = c + (-1.0 if i == 0 else 1.0) * (rc.constellation_pair_dist / 2.0) * ax
+        f = np.array([math.cos(self.yaw[i]), math.sin(self.yaw[i])])
+        l = np.array([-f[1], f[0]])
+        # 実際の点群 P と目標点群 T
+        P = np.stack([self.pos[i], self.pos[i] + L * f, self.pos[i] + L * l])
+        T = np.stack([tc, tc + L * e1, tc + L * e2])
+        d_con = float(((P - T) ** 2).sum(1).mean())
+        out[i] = rc.constellation_weight * math.exp(-d_con / (2.0 * rc.constellation_sigma ** 2))
+    return out
+```
+
+各ロボットの3点と目標3点の平均二乗距離 `d_con` をガウス関数で包み、0以上のポテンシャルとして返します。これにより、位置と向きが揃っているほど報酬が大きくなり、配置が崩れると自然に減少します。
+
+### 2. ポテンシャルベース報酬整形との統合
+
+星座報酬は、既存のポテンシャル報酬体系に統合されています。`_phi_parts` で全ポテンシャルをまとめて計算し、`_compute_rewards` で差分報酬 `γΦ(s') − Φ(s)` として与えます。
+
+```python
+def _phi_parts(self, force_held: bool = False):
+    carry = rc.carry_weight * float(np.clip(1.0 - m.geo(self.cargo) / m.G0, 0.0, 1.0))
+    hold = rc.hold_weight * float(self.held or force_held)
+    # ...
+    return carry, hold, appr, ready, self._constellation_phi(force_held)
+
+# _compute_rewards 内
+pc, ph, pa, pr, pk = self._phi
+nc, nh, na, nr, nk = self._phi_parts(force_held=success)
+team["carry"] = g * nc - pc
+team["hold"] = g * nh - ph
+ind["constellation"] = g * nk[i] - pk[i]
+```
+
+`constellation` は個別項として各エージェントに付与され、チーム報酬（carry、hold）と合成されます。全ポテンシャルが0以上なので、静止による idle ハックが原理的に防がれます。
+
+### 3. 段階カリキュラム：decPLM の Pinch-Lift-Move を三段階で再現
+
+`StageCurriculum` クラスで、decPLM の訓練カリキュラムを再現しています。
+
+```python
+class StageCurriculum:
+    STAGES = ("A", "B", "C")
+    # A: 保持済み・直線 / B: 未保持・直線 / C: 迷路・難易度可変
+    def update(self, success: bool) -> dict:
+        self.hist.append(float(success))
+        if len(self.hist) == self.window:
+            sr = float(np.mean(self.hist))
+            if sr >= self.up:
+                if self.idx < len(self.STAGES) - 1:
+                    self.idx += 1  # 段階昇格
+                else:
+                    self.difficulty = min(1.0, self.difficulty + self.diff_step)
+                self.hist.clear()
+        return self.options()
+```
+
+環境の `reset` は `options={"stage": "A"}` を受け取り、段階に応じた初期状態を設定します。
+
+```python
+if self.stage == "A":
+    # 保持済みで開始：隊形維持と搬送に集中
+    self.pos = np.stack([m.cargo_pos + perp * half * sgn, m.cargo_pos - perp * half * sgn])
+    self.grip[:] = True
+    self.held = True
+```
+
+段階Aでは保持済み・直線、段階Bでは未保持・直線、段階Cでは未保持・迷路という流れで、decPLM の「ピンチ・リフト・ムーブ」の段階的獲得を再現しています。
+
+### 4. パラメータ共有と左右対称性
+
+decPLM の「全ロボットが同じ方策を共有する」設計は、ネットワーク層と環境層の両方で体現されています。環境では観測の左右鏡映変換を提供し、ネットワークでは左右対称性の一貫性損失を用います。
+
+```python
+def mirror_obs_np(visual: np.ndarray, vector: np.ndarray):
+    v = vector.copy()
+    v[..., list(VEC_MIRROR_NEG)] *= -1.0
+    return np.flip(visual, axis=-2).copy(), v
+```
+
+`VEC_MIRROR_NEG` には、左右反転で符号が反転する成分（y方向速度、回転速度、相対位置のy成分など）が定義されており、パラメータ共有下でも左右の区別が自然に処理されます。
+
+実装コードは以下のレポジトリに保管しています。
+
+https://github.com/Shinichi0713/Reinforce-Learning-Study/tree/main/miulti-agent/collaborative_transportation/src
+
+## 総括
+
+decPLM とは、複数のロボットが通信や中央制御なしに荷物を協調搬送する分散強化学習の手法です。
+本実装では、その核心である「星座報酬（Constellation Reward）」と「段階カリキュラム」を、2Dグリッド上の2ロボット協調搬送環境に移植しました。
+
+適用した理由は、問題の数学的構造が同型であることです。decPLM の「N台が荷物を一体として動かす」問題と、今回の「2台が荷物を中点拘束で運ぶ」問題は、本質的に同じ「複数の推進点を持つ剛体の協調制御」だからです。[Multi-Quadruped Transport](https://arxiv.org/html/2509.14342v3)
+
+持ち込んだのは二つの仕組みです。第一に、星座報酬です。各ロボットの「中心・前方点・側方点」の3点を、荷物中心と進行方向から決まる目標点群に合わせるポテンシャルを計算し、差分報酬 `γΦ(s') − Φ(s)` として与えます。これにより、位置と向きが揃っているほど報酬が増え、配置が崩れると自然に減少します。既存の粗い隊形報酬や間隔ペナルティを、精密な「剛体結合のように振る舞え」という信号に置き換えています。[Multi-Quadruped Cooperative Object Transport](https://arxiv.org/html/2509.14342v3)
+
+第二に、段階カリキュラムです。decPLM のピンチ・リフト・ムーブに対応して、段階A（保持済みで直進）→段階B（未保持で直進）→段階C（迷路搬送）の三段階で訓練します。成功率に応じて自動的に難易度を上げるため、複雑な協調を段階的に獲得できます。[decPLM Project Page](https://decplm.github.io/)
+
+ただし、そのまま移植したわけではありません。decPLM は3D物理シミュレーションで接触力による保持を前提としていますが、今回の環境は2Dグリッドで「gripの二値拘束」と「中点拘束」で荷物を保持します。したがって接触力に基づく報酬項は流用せず、代わりに「保持状態のポテンシャル」と「目標スロットへの配置ポテンシャル」に置き換えています。一方で、迷路探索や視覚ナビゲーションの部分は decPLM にない今回環境の独自要素なので、既存の測地距離ベースの経路追従とレイスキャン観測は維持しました。[Multi-Quadruped Cooperative Object Transport](https://arxiv.org/html/2509.14342v3)
+
+実装の核心は `_constellation_phi` メソッドに集約されています。各ロボットの3点と目標3点の平均二乗距離をガウス関数で包み、0以上のポテンシャルとして返します。これを `_compute_rewards` で差分報酬化し、チーム報酬と個別報酬のハイブリッドで分配します。全ポテンシャルを0以上に保つことで、静止して報酬を稼ぐ idle ハックを原理的に防いでいます。
+
+また、decPLM と同様に全エージェントで方策パラメータを共有し、左右鏡映の一貫性損失を加えることで、通信なし・中央制御なしの分散実行を実現しています。CTDE（集中学習・分散実行）の枠組みで MAPPO を用い、学習時のみグローバル状態を価値関数に利用することで、個別報酬下でも正確なクレジットアサインメントを行います。
+
+要するに、decPLM の「協調搬送の報酬設計モジュール」を取り込みつつ、2Dグリッドの物理と迷路探索の独自設計を維持することで、通信なしの2ロボット協調搬送を学習するシステムを構築した、というのが本実装のエッセンスです。
 
