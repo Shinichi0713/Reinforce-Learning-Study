@@ -50,7 +50,7 @@ def resize_gif(input_path, output_path, scale=0.5):
     print(f"  - リサイズ後: {new_size:.2f} MB ({new_width}x{new_height})")
 
 # 実行
-input_gif = r"D:\PycharmProjects\RL_research\Reinforce-Learning-Study\physical_engine\chess\doc\image\go_agent.gif"
-output_gif = r"D:\PycharmProjects\RL_research\Reinforce-Learning-Study\physical_engine\chess\doc\image\go_agent_compressed.gif"
+input_gif = r"D:\PycharmProjects\RL_research\Reinforce-Learning-Study\miulti-agent\collaborative_transportation\doc\image\5_decPLMimprovement_result\trained.gif"
+output_gif = r"D:\PycharmProjects\RL_research\Reinforce-Learning-Study\miulti-agent\collaborative_transportation\doc\image\5_decPLMimprovement_result\trained_compressed.gif"
 
 resize_gif(input_gif, output_gif, scale=0.3)
